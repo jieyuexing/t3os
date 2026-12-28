@@ -1,0 +1,33 @@
+#!/bin/bash
+# The first start in WSL, run as root (see /etc/wsl-distribution.conf). It makes the login
+# user and does nothing else: no network, no services, nothing on Windows. WSL opens a shell
+# only after this ends with 0. Until then it runs again at each start, so each part first
+# looks at what is there.
+set -euo pipefail
+uid=1000 # WSL logs in with this one
+settings=/etc/t3os/settings
+
+user=$(id -un "$uid" 2>/dev/null || true)
+while [[ -z $user ]]; do
+  read -rp 'Name for your Linux user: ' name || exit 1
+  if [[ ! $name =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    echo 'Use small letters, digits, - and _. Start with a letter.'
+  elif adduser --quiet --gecos '' --disabled-password --uid "$uid" "$name"; then
+    user=$name
+  fi
+done
+# The GPU groups now, because services of the user only get the groups from before their start.
+usermod -aG sudo,render,video,kvm "$user"
+
+until [[ $(passwd -S "$user" | cut -d' ' -f2) == P ]]; do
+  passwd "$user" || read -rp 'No password yet. Press Enter to try again. ' || exit 1
+done
+
+if [[ ! -s $settings ]]; then
+  sed -i "1s/\"time\":\"[^\"]*\"/\"time\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"/" /var/lib/t3os/history.jsonl
+  printf 'T3OS_USER=%s\nT3CODE_CHANNEL=stable\n' "$user" >"$settings.new"
+  mv "$settings.new" "$settings"
+fi
+echo
+echo 'Linux is ready. T3 Code and the agents are not installed yet. That needs the internet:'
+echo '  sudo t3os-wsl setup'

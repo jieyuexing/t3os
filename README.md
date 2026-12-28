@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **This branch is an unofficial prototype of t3os in WSL2, for Windows x64. You build it yourself.**
+> Start with [wsl/README.md](wsl/README.md). Do not follow the steps on this page: they are for a real PC,
+> and they erase a drive.
+
 <img src="docs/header.svg" alt="t3os" width="100%">
 
 > [!WARNING]

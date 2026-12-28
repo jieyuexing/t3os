@@ -1,0 +1,397 @@
+#!/bin/bash
+# T3 Code, the agents and their screens in WSL.
+#   sudo t3os-wsl setup [--port N]   install what is missing. Run it again after a failure
+#   t3os-wsl verify                  check that all of it works. Opens two agent screens
+# The port of T3 Code is 13773, not 3773, because T3 Code on Windows can have that one.
+set -euo pipefail
+state=/var/lib/t3os
+checks=/usr/local/lib/t3os/wsl_check.py
+wsl_install='python3 -I /usr/local/lib/t3os/wsl_install.py'
+install="$wsl_install install"
+settings=/etc/t3os/settings
+apt=(apt-get -y -o DPkg::Lock::Timeout=600
+  -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+# apt stops with an error where it would have to remove a package. This is also for the scripts that
+# setup starts, such as t3os-desktop-setup, and only for them.
+apt-get() { command apt-get -o APT::Get::Remove=false "$@"; }
+export -f apt-get
+
+die() {
+  echo "t3os-wsl: $*" >&2
+  exit 1
+}
+
+# Use the same tools during setup and in plain shells. The same line as in t3os-firstboot.
+tool_path='export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/go/bin:$HOME/.local/share/vite-plus/bin:$HOME/.local/share/pnpm/bin:$HOME/.bun/bin:$HOME/.opencode/bin:$HOME/.vite-plus/bin:$PATH"'
+
+# More for as_user. `replace FILE COMMAND` puts the output of the command into the file. It changes all
+# of the file or nothing, and keeps its mode and links to it. `private NAME COMMAND` is for programs
+# that read the settings of the user: their messages can hold keys, and must not get into the logs.
+# `$install --private` does the same for installers.
+user_functions='replace() {
+  local file new
+  file=$(readlink -f "$1") || return
+  new=$(mktemp "$file.XXXXXX") || return
+  { cp -p "$file" "$new" && "${@:2}" >"$new" && mv "$new" "$file"; } || { rm -f "$new"; return 1; }
+}
+private() {
+  local status=0
+  "${@:2}" >/dev/null 2>&1 || status=$?
+  ((status == 0)) || echo "$1 stopped with status $status. Its messages can hold your settings, so they are not here" >&2
+  return "$status"
+}'
+
+# The proxy of the caller is for the downloads of this run. It leaves the environment here, so the
+# checks and the services do not get it. The steps with downloads take it back with `eval "$proxy"`.
+proxy=
+secrets=()
+take_proxy() {
+  local name value host
+  for name in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+    value=${!name:-}
+    [[ -z $value ]] || proxy+="export $name=$(printf %q "$value")"$'\n'
+    [[ -n $value && $name != no_proxy && $name != NO_PROXY ]] || continue
+    value=${value#*://} value=${value%/} # user:password@host:port
+    host=${value##*@}
+    [[ $value != *@* ]] || secrets+=("${value%@*}")
+    secrets+=("$host")
+    host=${host//[][]/} # of IPv6
+    secrets+=("${host%:*} port ${host##*:}")
+    case $host in localhost:* | 127.* | ::1:*) ;; *) secrets+=("${host%:*}") ;; esac
+  done
+  unset http_proxy https_proxy no_proxy all_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY
+}
+
+# What gets into the logs and on the screen. curl and apt name the proxy in their errors, and
+# installers can show addresses with a key in them.
+redact() { T3OS_HIDE=$(printf '%s\n' ${secrets[@]+"${secrets[@]}"}) python3 -I /usr/local/lib/t3os/wsl_install.py redact; }
+
+# Without the locks of setup: a program that an installer leaves running would keep them.
+as_user() {
+  env -i -C "/home/$user" HOME="/home/$user" USER="$user" LOGNAME="$user" SHELL=/bin/bash \
+    PATH="$PATH" XDG_RUNTIME_DIR="/run/user/$uid" \
+    runuser -u "$user" -- bash -lc "set -eo pipefail; $tool_path; $user_functions
+$1" 8>&- 9>&-
+}
+
+# as_user with the proxy. It goes through a pipe, because all users can see the arguments of a program.
+# T3OS_RUN is another one for each setup, so that no installer starts twice in one. T3OS_ONE_TRY is for round_two.
+download() {
+  printf %s "$proxy" | as_user "eval \"\$(cat)\"
+export T3OS_RUN=$$-$started T3OS_ONE_TRY=${again:+1}
+$1"
+}
+
+duration() { (($1 < 60)) && echo "$1 s" || echo "$(($1 / 60)) min $(($1 % 60)) s"; }
+
+# Each step leaves a stamp, so the next run skips it. One blocked website must not stop the
+# other steps, so a failure counts at the end. The status is the one of the step, not of the log.
+failed=()
+again=
+step() {
+  [[ ! -e $state/$1.done && " ${failed[*]-} " != *" $1 "* ]] || return 0
+  echo "t3os: $2"
+  local status start=$SECONDS log=$state/$1.log
+  # Only root can read it, because redact cannot know every key. A new file: someone can have the old one open.
+  if [[ "$again " == *" $1 "* ]]; then
+    echo "$once_more" >>"$log"
+  else
+    rm -f "$log"
+    (umask 077 && : >"$log")
+  fi
+  set +e # an `if` around the step would turn off `set -e` in it
+  (set -e && "$1") </dev/null 2>&1 | redact | tee -a "$log"
+  status=("${PIPESTATUS[@]}")
+  set -e
+  # Ctrl-C ends the programs, but bash can go on after it.
+  if [[ " ${status[*]} " == *" 130 "* ]]; then
+    echo "t3os-wsl: stopped. What is installed stays. To go on: sudo t3os-wsl setup" >&2
+    exit 130
+  fi
+  [[ ${status[*]:1} == "0 0" ]] || echo "t3os: $log is not complete (filter ${status[1]}, tee ${status[2]})" >&2
+  if ((status[0] == 0)); then
+    touch "$state/$1.done"
+    echo "t3os: $1 is done, $(duration $((SECONDS - start)))"
+  else
+    failed+=("$1")
+    echo "t3os: $1 failed with status ${status[0]} after $(duration $((SECONDS - start))). To see its log: sudo cat $log" >&2
+  fi
+}
+
+once_more="---- once more ----"
+
+# The reasons again, because the screen has moved on since then. Only those of the last round.
+stop_if_failed() {
+  ((${#failed[@]})) || return 0
+  local part
+  for part in "${failed[@]}"; do
+    echo "$part:"
+    awk -v mark="$once_more" '$0 == mark { said = "" } sub(/^t3os: /, "  ") { said = said $0 "\n" } END { printf "%s", said }' "$state/$part.log" | grep . || echo "  the last lines of the log say more: sudo cat $state/$part.log"
+  done >&2
+  die "not complete: ${failed[*]}. $1
+What is installed stays. To retry only the rest: sudo t3os-wsl setup${proxy:+
+Give it the same proxy settings again, because setup does not keep them.}"
+}
+
+# Each step with apt runs this first. Ubuntu's daily updates hold daily_lock until they are done,
+# also between two runs of dpkg. The step has the lock until it ends.
+prepare_apt() {
+  exec 9>/var/lib/apt/daily_lock
+  flock -n 9 || {
+    echo "waiting for the daily updates of Ubuntu"
+    flock -w 3600 9 || die "the daily updates of Ubuntu still run. Try again later"
+  }
+  # After a stop in the middle of an install, apt refuses to work until dpkg has run. dpkg fails if a
+  # package still waits for another one. apt installs that one, and then dpkg must succeed.
+  local configure=(dpkg --force-confdef --force-confold --configure -a)
+  "${configure[@]}" || echo "installing what the packages above need"
+  "${apt[@]}" update
+  "${apt[@]}" --fix-broken install
+  "${configure[@]}"
+}
+
+# A real PC also removes snapd and upgrades everything here. Nothing below needs that, and the scripts
+# of those packages can change the kernel that all distributions share. Ubuntu's own updates stay on.
+packages() {
+  umask 022 # as in desktop: other users read what these two make, whatever the umask of the caller is
+  eval "$proxy"
+  add_github_source
+  prepare_apt
+  local package wanted=()
+  for package in "${base_packages[@]}" "${browser_packages[@]}"; do
+    # Windows has the Wi-Fi, and avahi would announce this PC a second time.
+    [[ $package == avahi-daemon || $package == iw ]] || wanted+=("$package")
+  done
+  "${apt[@]}" install "${wanted[@]}"
+  ln -sf /usr/bin/fdfind /usr/local/bin/fd
+}
+
+prepare_user() {
+  local tries=30
+  # Ubuntu's .bashrc returns early for non-interactive shells.
+  # No `exit` here: in a login shell, it runs ~/.bash_logout, and that fails without a terminal.
+  as_user "touch ~/.bashrc
+    line=$(printf %q "$tool_path") status=0
+    grep -Fxq \"\$line\" ~/.bashrc || status=\$?
+    [ \$status -lt 2 ]
+    with_line() { echo \"\$line\" && cat ~/.bashrc; }
+    if ((status)); then replace ~/.bashrc with_line; fi"
+  loginctl enable-linger "$user"
+  until [[ -S /run/user/$uid/bus ]]; do
+    ((tries--)) || die "systemd did not start the services of $user. See: systemctl status user@$uid"
+    sleep 1
+  done
+}
+
+# Without --enable-services: Chrome comes last and can fail, and the services need a password first.
+desktop() {
+  umask 022
+  eval "$proxy"
+  prepare_apt
+  $install "the agent screens" /usr/local/sbin/t3os-desktop-setup
+}
+
+# Does not touch a service that runs. After too many failures, systemd waits for reset-failed.
+start() {
+  as_user "systemctl --user daemon-reload
+    systemctl --user reset-failed $* 2>/dev/null || true
+    systemctl --user enable --now $*"
+}
+
+# The part of stick/desktop.sh for the user. The rest of it is for a real PC.
+screens() {
+  as_user 'mkdir -p ~/.config/t3os
+    cd ~/.config/t3os
+    umask 077
+    [ -s vnc-password ] || [ -s vncpasswd ] || python3 -c "import secrets
+print(\"\".join(secrets.choice(\"abcdefghijkmnopqrstuvwxyz23456789\") for _ in range(8)), end=\"\")" >vnc-password
+    [ -s vncpasswd ] || vncpasswd -f <vnc-password >vncpasswd'
+  start t3os-display.service t3os-wm.service t3os-panel.service t3os-spaced.service
+  as_user "python3 -I $checks screens"
+}
+
+server() {
+  as_user "python3 -I $checks localhost"
+  start t3code.service
+  as_user "python3 -I $checks server $port"
+}
+
+# `register` adds the screen tools, but only if the program has no tools with that name. If the program
+# does not show them after that, its settings go back to what they were.
+claude() {
+  download "$install --private --program claude --url https://downloads.claude.ai/claude-code-releases/bootstrap.sh 'Claude Code' bash -s latest"
+  as_user "python3 -I $checks register claude"
+}
+
+codex() {
+  download "CODEX_NON_INTERACTIVE=1 $install --private --program codex --url https://chatgpt.com/codex/install.sh Codex sh"
+  as_user "python3 -I $checks register codex"
+}
+
+# The settings come first, so that the server never starts on another port. It listens only on
+# localhost, which WSL also opens on Windows. These two lines stay after a failure: without them,
+# a service that is already there could open the port to other networks.
+t3code() {
+  as_user "umask 077
+    mkdir -p ~/.t3/userdata
+    touch ~/.t3/service.env
+    [ -s ~/.t3/userdata/settings.json ] || echo '{\"keepAwakeWhileAgentsWork\":false}' >~/.t3/userdata/settings.json
+    replace ~/.t3/service.env awk '/^T3CODE_PORT=/ { next } /^T3CODE_(LAN|HOST)=/ { said = 1 } { print }
+      END { print \"T3CODE_PORT=$port\"; if (!said) print \"T3CODE_LAN=false\" }' ~/.t3/service.env"
+  download "T3CODE_CHANNEL=$T3CODE_CHANNEL $install --private --program t3 --url https://t3.codes/install.sh 'T3 Code' sh"
+  # The last look before something can start.
+  as_user "python3 -I $checks localhost
+    private 't3 service install' t3 service install
+    systemctl --user restart t3code.service"
+}
+
+# With T3OS_INSTALL, install-linux-user.sh downloads as we do here, and leaves Vite+ to us. If there is no vp
+# after a failure, the check at the end counts. That script also fails for what is not in its list of tools,
+# such as Playwright's Chromium.
+tools() {
+  local bad=0
+  download "$install --program vp --url https://vite.plus Vite+ bash" || ! as_user 'command -v vp >/dev/null' || bad=1
+  download "UV_NO_MODIFY_PATH=1 $install --program uv --url https://astral.sh/uv/install.sh uv sh" || bad=1
+  download "T3OS_INSTALL='$wsl_install' $install 'the other dev tools' bash /usr/local/share/t3os/install-linux-user.sh" || bad=1
+  as_user "python3 -I $checks tools" || bad=1
+  return "$bad"
+}
+
+# Without the packages: nothing here works without those.
+steps() {
+  step claude "Claude Code"
+  step codex "Codex"
+  step t3code "installing T3 Code"
+  if [[ -e $state/t3code.done ]]; then step server "starting T3 Code"; fi
+  step desktop "installing the agent screens"
+  if [[ -e $state/desktop.done ]]; then step screens "starting the agent screens"; fi
+  step tools "installing dev tools (slow)"
+}
+
+# One more round for the steps in which a download failed and nothing was left half done. Some networks fail
+# for minutes, and the other steps took a while. Each download has one try here, not all of them again.
+round_two() {
+  local part others=() pause=5
+  for part in ${failed[@]+"${failed[@]}"}; do
+    if grep -q '^t3os: .*This can be temporary$' "$state/$part.log"; then again+=" $part"; else others+=("$part"); fi
+  done
+  [[ -n $again ]] || return 0
+  echo "t3os: this can have been the network:$again. Again in $pause s"
+  sleep "$pause"
+  failed=(${others[@]+"${others[@]}"})
+  steps
+}
+
+running() { as_user "systemctl --user is-active --quiet $1" 2>/dev/null; }
+
+# Nothing if there is no file yet. A file that cannot be read is an error.
+saved_port() { [[ ! -e $1/.t3/service.env ]] || sed -n 's/^T3CODE_PORT=\([0-9]\{1,5\}\)$/\1/p' "$1/.t3/service.env" | tail -n 1; }
+
+setup() {
+  ((EUID == 0)) || die "run: sudo t3os-wsl setup"
+  cd / # not the folder of the caller: a program could load a file from there as root
+  take_proxy
+  started=$(date +%s)
+  local virt
+  virt=$(systemd-detect-virt) && [[ $virt == wsl && -d /run/systemd/system ]] || die "this works only in WSL2 with systemd"
+  [[ -s $settings ]] || die "no Linux user yet. Start this distribution with: wsl -d <name>"
+  # shellcheck source=/dev/null
+  . "$settings"
+  user=$T3OS_USER uid=$(id -u "$T3OS_USER")
+  local old part
+  old=$(saved_port "/home/$user") || die "cannot read /home/$user/.t3/service.env"
+  port=${port:-${old:-13773}}
+  # 5910 to 5999 are for the agent screens.
+  [[ $port =~ ^[1-9][0-9]{3,4}$ ]] && ((port >= 1024 && port <= 65535 && (port < 5900 || port > 5999))) ||
+    die "the port must be from 1024 to 65535, and not from 5900 to 5999"
+  exec 8>/run/t3os-wsl.lock
+  flock -n 8 || die "setup already runs in another window"
+  [[ $port == "$old" ]] || rm -f "$state/t3code.done"
+
+  # Look before the downloads. A server of ours that already runs has these for a good reason.
+  [[ $port == "$old" ]] && running t3code.service || python3 -I "$checks" port "$port" ||
+    die "choose another port with: sudo t3os-wsl setup --port N"
+  running t3os-display.service || python3 -I "$checks" display || die "stop the other screen, then try again"
+  as_user "python3 -I $checks settings" || die "T3 Code must listen on localhost only. Setup did not change the file"
+  # A service that is already there would open the port to other networks. This step says localhost.
+  as_user "python3 -I $checks localhost" 2>/dev/null || rm -f "$state/t3code.done"
+
+  # A stamp must not hide what is gone since then, or an installer that failed since then. What has no stamp
+  # now looks for itself.
+  rm -f "$state"/{claude,codex,server,screens}.done
+  # install-linux-user.sh cannot install the dev tools that are in `packages` here.
+  for part in packages:git packages:gh packages:btop packages:tmux packages:curl \
+    desktop:Xvnc desktop:google-chrome-stable t3code:t3; do
+    as_user "command -v ${part#*:} >/dev/null && [ ! -e ~/.local/state/t3os/${part#*:}.unfinished ]" || rm -f "$state/${part%:*}.done"
+  done
+  as_user "python3 -I $checks tools && ! ls ~/.local/state/t3os | grep -Eqv '^(claude|codex|t3)[.]'" >/dev/null 2>&1 || rm -f "$state/tools.done"
+
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+  # shellcheck source=stick/root/usr/local/lib/t3os/packages.sh
+  . /usr/local/lib/t3os/packages.sh
+  step packages "installing packages"
+  stop_if_failed "The other steps need the packages"
+  prepare_user
+  steps
+  round_two
+  stop_if_failed "All of it took $(duration "$SECONDS")"
+  cat <<EOF
+
+T3 Code and the screens run. Setup took $(duration "$SECONDS"). This window does not know the new commands yet. Type here:
+  exec bash -l
+  t3os-wsl verify
+  t3 pair          the pairing code for T3 Code. It is a secret
+T3 Code:  http://localhost:$port in a browser on Windows
+Screens:  localhost:5999 in a VNC viewer on Windows. Password: cat ~/.config/t3os/vnc-password
+Keep a window of this distribution open. WSL stops it soon after the last one closes.
+EOF
+}
+
+verify() {
+  ((EUID != 0)) || die "run this without sudo"
+  eval "$tool_path"
+  local bad=0 port unit said
+  port=$(saved_port "$HOME") || die "cannot read ~/.t3/service.env"
+  check() {
+    if said=$("${@:2}"); then echo "ok      $1${said:+: $said}"; else echo "FAILED  $1" && bad=1; fi
+  }
+  # The PATH is the one of setup: that of a login shell. What the start files print is not for here.
+  dev_tools() {
+    if bash -lc "$tool_path; python3 -I $checks tools >&3" 3>&1 >/dev/null; then
+      [[ ! -e $state/tools.done ]] || return 0
+      echo "t3os: setup did not complete the step \`tools\`. To see why: sudo cat $state/tools.log" >&2
+    fi
+    echo "t3os: to install what is missing: sudo t3os-wsl setup" >&2
+    return 1
+  }
+  chrome() { env -u DISPLAY timeout 60 google-chrome --headless --dump-dom about:blank >/dev/null; }
+  for unit in t3code t3os-display t3os-wm t3os-panel t3os-spaced; do
+    check "service $unit" systemctl --user is-active --quiet "$unit.service"
+  done
+  check "T3 Code is set to localhost only" python3 -I "$checks" localhost
+  check "T3 Code of this distribution answers on port ${port:-?}, on localhost only" python3 -I "$checks" server "${port:-0}"
+  check "the main screen of this distribution has port 5999, on localhost only" python3 -I "$checks" screens
+  check "screen tools of Claude Code" python3 -I "$checks" registered claude
+  check "screen tools of Codex" python3 -I "$checks" registered codex
+  check "no installer stopped halfway" python3 -I "$checks" installers
+  check "the screen tools give two callers separate screens" timeout 300 python3 -I "$checks" sessions
+  check "dev tools" dev_tools
+  check "browser: user namespaces for its sandbox" unshare -Ur true
+  check "browser: Chrome starts with its default settings" chrome
+  echo "Not checked: real sessions, so no agent has used the screen tools yet. Log in to Claude Code and Codex, and ask both at the same time for a screenshot of their screen."
+  return "$bad"
+}
+
+usage="usage: sudo t3os-wsl setup [--port N] | t3os-wsl verify"
+port=
+case "$#:${1:-}:${2:-}" in
+  1:setup:) setup ;;
+  3:setup:--port)
+    [[ -n $3 ]] || die "$usage"
+    port=$3
+    setup
+    ;;
+  1:verify:) verify ;;
+  *) die "$usage" ;;
+esac

@@ -1,0 +1,5 @@
+# All WSL2 distributions share the network, and each one hears of every new network card. Ubuntu's
+# 99-systemd.rules then sets the sysctl values of that card, for all distributions.
+# `:=` is final: udev ignores each later RUN for such an event. An update of systemd replaces only
+# the rules in /usr/lib, not this file.
+SUBSYSTEM=="net", RUN:="/usr/bin/true"

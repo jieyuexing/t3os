@@ -1,0 +1,1 @@
+# cloud-init has nothing to do here. It would look for its settings on the Windows drive.
