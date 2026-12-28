@@ -531,6 +531,26 @@ class DevToolsTests(unittest.TestCase):
         missing = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("  MISS")]
         self.assertEqual(missing, ["fnm", "yt-dlp"], result.stdout + result.stderr)
 
+    def test_half_of_an_installer_does_not_run(self):
+        stubs = dict.fromkeys("git gh delta lazygit tig rg fd jq btop tmux ffmpeg yt-dlp cloc tokei just hyperfine go npx ccusage".split(), "") | {
+            "uname": '[ "$1" = -s ] && echo Linux || echo x86_64',
+            # The first half of each installer already puts the program in its place.
+            "curl": """case "$*" in *fnm*) t=fnm ;; *bun*) t=bun ;; *vite*) t=vp ;; *pnpm*) t=pnpm ;; *) t=opencode ;; esac
+                echo "echo $t \\$* >>~/ran; echo >~/.local/bin/$t; chmod +x ~/.local/bin/$t"
+                exit $STATUS"""}
+        for status, code, ran in (("18", 1, ""), ("0", 0, "fnm --install-dir {}/.local/bin --skip-shell\nbun\nvp\npnpm\nopencode\n")):
+            with self.subTest(curl=status), tempfile.TemporaryDirectory() as tmp:
+                for name, text in stubs.items():
+                    Path(tmp, name).write_text(f"#!/bin/sh\n{text}\n")
+                    Path(tmp, name).chmod(0o755)
+                for name in ("bash", "cat", "chmod", "env", "mkdir", "mktemp", "rm", "sh"):
+                    Path(tmp, name).symlink_to(shutil.which(name))
+                Path(tmp, "ran").touch()
+                result = subprocess.run(["bash", str(STICK / "install-linux-user.sh")], text=True, capture_output=True,
+                                        env={"HOME": tmp, "PATH": tmp, "STATUS": status})
+                self.assertEqual(Path(tmp, "ran").read_text(), ran.format(tmp), result.stdout + result.stderr)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
     def test_a_failed_playwright_chromium_download_fails_verification(self):
         stubs = dict.fromkeys("git gh delta lazygit tig rg fd jq btop tmux fnm ffmpeg yt-dlp cloc tokei just curl hyperfine go vp pnpm opencode".split(), "") | {
             "uname": '[ "$1" = -s ] && echo Linux || echo x86_64',

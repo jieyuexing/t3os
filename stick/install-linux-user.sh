@@ -46,6 +46,13 @@ install_file() {
   curl -fsSL -o "$TMP/$1.file" "$2" && install -m 0755 "$TMP/$1.file" "$BIN/$1"
 }
 
+# run_installer <name> <url> <command...>: runs the command on the script from the URL. Not through a pipe,
+# because then the first half of a script runs before curl knows that the download failed.
+run_installer() {
+  curl -fsSL "$2" >"$TMP/$1.sh" && "${@:3}" <"$TMP/$1.sh"
+  rm -f "$TMP/$1.sh"
+}
+
 if ! have jq; then
   log "Installing jq (needed to resolve GitHub releases)"
   install_file jq "https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64"
@@ -157,27 +164,27 @@ fi
 
 if ! have fnm; then
   log "Installing fnm"
-  curl -fsSL https://fnm.vercel.app/install | bash -s -- --install-dir "$BIN" --skip-shell
+  run_installer fnm https://fnm.vercel.app/install bash -s -- --install-dir "$BIN" --skip-shell
 fi
 
 if ! have bun; then
   log "Installing bun"
-  curl -fsSL https://bun.sh/install | bash
+  run_installer bun https://bun.sh/install bash
 fi
 
 if ! have vp; then
   log "Installing Vite+ (provides vp, node, npm, npx)"
-  curl -fsSL https://vite.plus | bash
+  run_installer vp https://vite.plus bash
 fi
 
 if ! have pnpm; then
   log "Installing pnpm"
-  curl -fsSL https://get.pnpm.io/install.sh | env SHELL="${SHELL:-/bin/bash}" ENV="$HOME/.bashrc" sh -
+  run_installer pnpm https://get.pnpm.io/install.sh env SHELL="${SHELL:-/bin/bash}" ENV="$HOME/.bashrc" sh -
 fi
 
 if ! have opencode; then
   log "Installing OpenCode"
-  curl -fsSL https://opencode.ai/install | bash
+  run_installer opencode https://opencode.ai/install bash
 fi
 
 log "Installing Playwright Chromium (first boot installs its system libraries)"
