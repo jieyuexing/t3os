@@ -1,6 +1,7 @@
 """Run the scripts that first boot and the WSL package share, with stand-ins for all programs that change something.
 Run: python3 -m unittest discover tests"""
 
+import re
 import shutil
 import subprocess
 import tempfile
@@ -105,6 +106,27 @@ class InstallsTests(unittest.TestCase):
         out, log = self.dev_tools(curl=ran)[1:]
         self.assertEqual([line for line in log if " ran " in line], [f"{url} ran {'3 --install-dir' if name == 'fnm' else '0 '}" for name, url in self.INSTALLERS.items()], out)
         self.assertIn("read more", log)  # the rest of the file is its stdin, as in a pipe
+
+    def test_the_wsl_package_can_bring_its_own_installs(self):
+        tag = "[[ $* != *redirect_url* ]] || printf '302 https://github.com/a/b/releases/tag/v1'"
+        plain = [re.sub("tmp[.]\\w+/", "", line) for line in self.dev_tools(gone=["cloc"], curl=tag)[2] if line.startswith("curl ")]
+        self.assertEqual([line.split()[-1] for line in plain if "github" not in line], list(self.INSTALLERS.values()))
+        missing, out, log = self.dev_tools({"T3OS_INSTALL": "own -I"}, gone=["cloc"], own=tag)
+        self.assertFalse([line for line in log if line.startswith("curl ")], log)
+        asked = [re.sub("tmp[.]\\w+/", "", line) for line in log if line.startswith("own ")]
+        # The same downloads, with the same arguments. Vite+ has a step of its own there.
+        self.assertEqual([line for line in asked if "own -I curl " in line], [line.replace("curl ", "own -I curl ", 1) for line in plain if "github" in line])
+        self.assertEqual([line for line in asked if "own -I curl " not in line], [f"own -I install --program {name} --url {url} {name} {command}" for (name, url), command in zip(
+            ((name, url) for name, url in self.INSTALLERS.items() if name != "vp"),
+            (f"bash -s -- --install-dir {self.tmp}/home/.local/bin --skip-shell", "bash", f"env SHELL=/bin/bash ENV={self.tmp}/home/.bashrc sh -", "bash"))])
+        self.assertIn("vp", missing)
+        # What an installer left when it failed does not count there.
+        state = self.tmp / "home/.local/state/t3os"
+        state.mkdir(parents=True)
+        (state / "bun.unfinished").touch()
+        for env, counts in (({"T3OS_INSTALL": "own"}, False), ({}, True)):
+            missing, out, log = self.dev_tools(env, own="", curl="", bun="", vp="", pnpm="", fnm="", opencode="")
+            self.assertEqual((missing, any("bun.sh" in line for line in log)), ([] if counts else ["bun"], not counts), out)
 
 
 if __name__ == "__main__":

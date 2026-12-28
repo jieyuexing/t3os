@@ -63,6 +63,14 @@ run_installer() {
   curl -fsSL "$2" >"$TMP/$1.installer" && "${@:3}" <"$TMP/$1.installer"
 }
 
+# The WSL package sets this. Its program tries a download again when the network fails, and notes when
+# an installer fails, because what that leaves can be half a program.
+if [[ -n "${T3OS_INSTALL:-}" ]]; then
+  curl() { $T3OS_INSTALL curl "$@"; }
+  run_installer() { $T3OS_INSTALL install --program "$1" --url "$2" "$1" "${@:3}"; }
+  have() { type -P "$1" >/dev/null && [[ ! -e "$HOME/.local/state/t3os/$1.unfinished" ]]; }
+fi
+
 if ! have jq; then
   log "Installing jq (needed to resolve GitHub releases)"
   install_file jq "https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64"
@@ -182,7 +190,8 @@ if ! have bun; then
   run_installer bun https://bun.sh/install bash
 fi
 
-if ! have vp; then
+# In the WSL package, Vite+ comes before this script.
+if [[ -z "${T3OS_INSTALL:-}" ]] && ! have vp; then
   log "Installing Vite+ (provides vp, node, npm, npx)"
   run_installer vp https://vite.plus bash
 fi
