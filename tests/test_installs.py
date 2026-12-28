@@ -62,6 +62,28 @@ class InstallsTests(unittest.TestCase):
             add(body, status)
             self.assertEqual((key.read_text(), self.mode(key), source.exists()), ("key 077", "644", True))
 
+    def test_the_desktop_setup_trusts_no_file_of_other_users(self):
+        text = (STICK / "root/usr/local/sbin/t3os-desktop-setup").read_text()
+        text = text.replace("/usr/local/lib/t3os/packages.sh", str(STICK / "root/usr/local/lib/t3os/packages.sh")).replace("/etc/", f"{self.tmp}/etc/")
+        (self.tmp / "etc/xdg/openbox/rc.xml").touch()
+        (self.tmp / "etc/t3os/settings").touch()
+        (self.tmp / "etc/t3os/AGENTS.md").write_text("notes")
+        (self.tmp / "json.py").write_text(f"open('{self.tmp}/loaded', 'w')\ndumps = repr\n")
+        apt = '[[ $* != *.deb ]] || { file=${!#}; cat "$file" >"$FAKE/deb"; ls -ld "$file" "${file%/*}" >"$FAKE/modes"; }; [[ $* != *.deb ]] || exit "$APT"'
+        programs = dict(curl=self.TO_FILE, apt_get=apt, usermod="", glib_compile_schemas="", cargo="")
+        for status, apt_status, body in ((0, 0, "chrome"), (0, 100, "chrome"), (18, 0, "half")):
+            with self.subTest(status=status, apt=apt_status):
+                (self.tmp / "deb").unlink(missing_ok=True)
+                code, out, log = self.run_script(text, "077", {"T3OS_USER": "me", "BODY": body, "STATUS": str(status), "APT": str(apt_status)}, **programs)
+                self.assertEqual(code, status or apt_status, out)
+                self.assertFalse((self.tmp / "loaded").exists())
+                self.assertIn("notes", (self.tmp / "etc/codex/managed_config.toml").read_text())
+                self.assertEqual((self.tmp / "deb").exists(), not status)
+                if not status:
+                    folder, file = (self.tmp / "modes").read_text().splitlines()
+                    self.assertRegex(file, rf"^-rw-r--r--.* {self.tmp}/scratch/[^/]+/chrome\.deb$")
+                    self.assertRegex(folder, "^drwxr-xr-x")
+
 
 if __name__ == "__main__":
     unittest.main()

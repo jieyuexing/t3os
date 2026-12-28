@@ -39,7 +39,7 @@ sed -e 's|<name>Clearlooks</name>|<name>t3os</name>|' -e 's|<titleLayout>.*</tit
 # undo the hook). Run this again after editing it.
 mkdir -p /etc/claude-code /etc/codex
 ln -sfn /etc/t3os/AGENTS.md /etc/claude-code/CLAUDE.md
-python3 - <<'PY'
+python3 -I - <<'PY'
 import json
 manifest = open("/etc/t3os/AGENTS.md").read()
 open("/etc/codex/managed_config.toml", "w").write(
@@ -69,7 +69,11 @@ fi
 # Last, so a network that blocks Google still gets everything else.
 # /usr/local/bin/google-chrome is ours and is there before Chrome, so look for Chrome itself.
 if ! command -v google-chrome-stable >/dev/null; then
-  curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-  "${apt[@]}" install /tmp/chrome.deb
-  rm -f /tmp/chrome.deb
+  # Only root can write there. apt reads the file as the user _apt.
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL -o "$tmp/chrome.deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+  chmod 755 "$tmp"
+  chmod 644 "$tmp/chrome.deb"
+  "${apt[@]}" install "$tmp/chrome.deb"
 fi
