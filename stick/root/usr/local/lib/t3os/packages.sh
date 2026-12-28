@@ -39,12 +39,17 @@ browser_packages=(ca-certificates fonts-liberation libcurl4t64 libgtk-3-0t64 lib
   fonts-tlwg-loma-otf fonts-freefont-ttf)
 
 # GitHub CLI from GitHub's own repo. Ubuntu's gh lags behind, but it will do on a
-# network that blocks GitHub's.
+# network that blocks GitHub's. A failed download changes nothing, so an older key stays.
+# apt checks signatures as the user _apt, so both files need 644 with any umask.
 add_github_source() {
+  local new
   install -d -m 755 /etc/apt/keyrings
-  if curl -fsSL -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
-    https://cli.github.com/packages/githubcli-archive-keyring.gpg; then
-    echo 'deb [signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main' \
-      >/etc/apt/sources.list.d/github-cli.list
+  new=$(mktemp -d /etc/apt/keyrings/new.XXXXXX)
+  if curl -fsSL -o "$new/key" https://cli.github.com/packages/githubcli-archive-keyring.gpg && [[ -s $new/key ]]; then
+    echo 'deb [signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main' >"$new/list"
+    chmod 644 "$new/key" "$new/list"
+    mv "$new/key" /etc/apt/keyrings/githubcli-archive-keyring.gpg
+    mv "$new/list" /etc/apt/sources.list.d/github-cli.list
   fi
+  rm -rf "$new"
 }
