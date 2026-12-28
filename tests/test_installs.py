@@ -84,6 +84,28 @@ class InstallsTests(unittest.TestCase):
                     self.assertRegex(file, rf"^-rw-r--r--.* {self.tmp}/scratch/[^/]+/chrome\.deb$")
                     self.assertRegex(folder, "^drwxr-xr-x")
 
+    # What install-linux-user.sh looks for, without those that come from an installer of their own.
+    OTHERS = "git gh delta lazygit tig rg fd jq btop tmux ffmpeg yt-dlp cloc tokei just hyperfine go ccusage npx".split()
+    INSTALLERS = {"fnm": "https://fnm.vercel.app/install", "bun": "https://bun.sh/install", "vp": "https://vite.plus",
+                  "pnpm": "https://get.pnpm.io/install.sh", "opencode": "https://opencode.ai/install"}
+
+    def dev_tools(self, env=(), gone=(), **programs):
+        """Runs install-linux-user.sh without the programs of INSTALLERS. The tools that it says are missing, the output and the log."""
+        programs = {**dict.fromkeys(set(self.OTHERS) - set(gone), ""), "uname": "[[ $1 == -m ]] && echo x86_64 || echo Linux", **programs}
+        code, out, log = self.run_script((STICK / "install-linux-user.sh").read_text(), env=env, **programs)
+        missing = [line.split()[1] for line in out.splitlines() if line.startswith("  MISS ")]
+        self.assertEqual(code, int(bool(missing)), out)
+        return missing, out, log
+
+    def test_half_of_an_installer_does_not_run(self):
+        ran = f"""printf 'echo "%s ran $# $1" >>"{self.tmp}/log"; read -r next; echo "read $next" >>"{self.tmp}/log"\nmore\n' "${{!#}}\""""
+        for status in (18, 35, 56):
+            missing, out, log = self.dev_tools(curl=f"{ran}; exit {status}")
+            self.assertEqual((missing, [line for line in log if " ran " in line]), (["fnm", "bun", "vp", "pnpm", "opencode"], []), out)
+        out, log = self.dev_tools(curl=ran)[1:]
+        self.assertEqual([line for line in log if " ran " in line], [f"{url} ran {'3 --install-dir' if name == 'fnm' else '0 '}" for name, url in self.INSTALLERS.items()], out)
+        self.assertIn("read more", log)  # the rest of the file is its stdin, as in a pipe
+
 
 if __name__ == "__main__":
     unittest.main()
